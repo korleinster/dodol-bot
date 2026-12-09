@@ -15,9 +15,12 @@ from functools import lru_cache
 from typing import Mapping
 
 import discord
+from discord.errors import ConnectionClosed
 from discord.ext import commands, tasks
+from discord.voice_state import VoiceConnectionState
 
 from gtts import gTTS
+from src.voice_incident_log import VoiceIncidentLog, new_incident_id
 
 try:
     import edge_tts
@@ -206,6 +209,61 @@ def parse_tts_command(content: str) -> str | None:
     return None
 
 
+class _ObservedVoiceState(VoiceConnectionState):
+    """Capture only this client's voice boundary, before discord.py clears it.
+
+    Pinned discord.py 2.7.1 consumes some close codes in _poll_voice_ws. A
+    per-instance poll wrapper preserves the code without global logging or a
+    replacement of the library's reconnect implementation.
+    """
+
+    async def _connect_websocket(self, resume: bool):
+        ws = await super()._connect_websocket(resume)
+        poll = ws.poll_event
+
+        async def observed_poll():
+            try:
+                return await poll()
+            except ConnectionClosed as exc:
+                if not self._expecting_disconnect and not self.voice_client._intentional_disconnect:
+                    self.voice_client._note_voice_boundary("websocket_closed", exc.code)
+                raise
+            except asyncio.TimeoutError:
+                if not self._expecting_disconnect and not self.voice_client._intentional_disconnect:
+                    self.voice_client._note_voice_boundary("websocket_timeout", None)
+                raise
+
+        ws.poll_event = observed_poll
+        return ws
+
+    async def voice_state_update(self, data):
+        if data.get("channel_id") is None and not self._expecting_disconnect and not self.voice_client._intentional_disconnect:
+            self.voice_client._note_voice_boundary("external_voice_state", None)
+        await super().voice_state_update(data)
+
+
+class _ObservedVoiceClient(discord.VoiceClient):
+    def __init__(self, client, channel):
+        self._intentional_disconnect = False
+        self._incident_sink = getattr(client, "_voice_incident_sink", None)
+        self._incident_guild_id = channel.guild.id
+        super().__init__(client, channel)
+
+    def create_connection_state(self):
+        return _ObservedVoiceState(self)
+
+    def _note_voice_boundary(self, trigger: str, close_code: int | None) -> None:
+        if self._incident_sink is not None:
+            self._incident_sink(self._incident_guild_id, trigger, close_code, self)
+
+    async def disconnect(self, *, force: bool = False) -> None:
+        self._intentional_disconnect = True
+        try:
+            await super().disconnect(force=force)
+        finally:
+            self._intentional_disconnect = False
+
+
 class TTS(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -214,6 +272,50 @@ class TTS(commands.Cog):
         self._voice_incidents: set[int] = set()
         self._voice_connected_guilds: set[int] = set()
         self._voice_runtime_error_code: str | None = None
+        self._incident_log = VoiceIncidentLog(self.bn)
+        self._active_incident_ids: dict[int, str] = {}
+        self._boundary_evidence: dict[int, tuple[str, str, int | None, float, object]] = {}
+        bot._voice_incident_sink = self._note_voice_boundary
+        self._incident_log.record("process_start")
+
+    def _note_voice_boundary(self, guild_id: int, trigger: str, close_code: int | None, client: object) -> None:
+        previous = self._boundary_evidence.get(guild_id)
+        if (previous is not None and previous[4] is client and
+                previous[2] is not None and close_code is None and time.time() - previous[3] < 300):
+            return  # Keep the numeric close code over a later channel=None.
+        boundary_id = new_incident_id()
+        self._boundary_evidence[guild_id] = (boundary_id, trigger, close_code, time.time(), client)
+        self._incident_log.record(
+            "boundary", guild_id=guild_id, boundary_id=boundary_id,
+            trigger=trigger, close_code=close_code, status="disconnected",
+        )
+
+    def _begin_recorded_incident(self, guild_id: int, trigger: str, status: str, client: object | None, detection_path: str = "other") -> str:
+        existing = self._active_incident_ids.get(guild_id)
+        if existing is not None:
+            return existing
+        incident_id = new_incident_id()
+        self._active_incident_ids[guild_id] = incident_id
+        evidence = self._boundary_evidence.get(guild_id)
+        if evidence is not None and (time.time() - evidence[3] > 300 or (client is not None and evidence[4] is not client)):
+            evidence = None
+        self._incident_log.record(
+            "incident_start", guild_id=guild_id, incident_id=incident_id,
+            boundary_id=evidence[0] if evidence else None,
+            trigger=evidence[1] if evidence else trigger,
+            close_code=evidence[2] if evidence else None,
+            status=status, client_present=client is not None, detection_path=detection_path,
+        )
+        self._boundary_evidence.pop(guild_id, None)
+        return incident_id
+
+    def _end_recorded_incident(self, guild_id: int, outcome: str, status: str) -> None:
+        incident_id = self._active_incident_ids.pop(guild_id, None)
+        if incident_id is not None:
+            self._incident_log.record(
+                "incident_end", guild_id=guild_id, incident_id=incident_id,
+                outcome=outcome, status=status,
+            )
 
     def _voice_runtime_ready(self) -> bool:
         ready, code = detect_voice_runtime_capability()
@@ -364,7 +466,7 @@ class TTS(commands.Cog):
         print(f"[TTS] 음성 연결 복구 (guild={guild_id})")
         self._schedule_voice_alert(guild_id, "음성 연결이 복구되었습니다.")
 
-    async def _cleanup_voice_client(self, voice_client: discord.VoiceClient) -> None:
+    async def _cleanup_voice_client(self, voice_client: discord.VoiceClient) -> str:
         """Bound a stale-session cleanup before a new connect attempt."""
         try:
             await asyncio.wait_for(
@@ -374,18 +476,21 @@ class TTS(commands.Cog):
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
-            return
+            return "cleanup_timeout"
         except Exception:
             # The old client can already be half-closed. A subsequent connect is
             # still serialized, so do not let this best-effort cleanup leak out.
-            pass
+            return "cleanup_failure"
+        return "success"
 
-    async def ensure_connected(self, guild: discord.Guild) -> discord.VoiceClient | None:
+    async def ensure_connected(self, guild: discord.Guild, *, detection_path: str = "other") -> discord.VoiceClient | None:
         """Verify real voice liveness, then reconnect safely when needed."""
         vc_id = await self.get_voice_channel(guild.id)
         if not vc_id:
             self._voice_connected_guilds.discard(guild.id)
             self._voice_incidents.discard(guild.id)
+            self._end_recorded_incident(guild.id, "unconfigured", "unconfigured")
+            self._boundary_evidence.pop(guild.id, None)
             self._set_voice_health(
                 guild.id,
                 configured=False,
@@ -394,6 +499,7 @@ class TTS(commands.Cog):
             return None
 
         if not self._voice_runtime_ready():
+            self._begin_recorded_incident(guild.id, "runtime_unavailable", "unavailable", guild.voice_client, detection_path)
             self._set_voice_health(
                 guild.id,
                 configured=True,
@@ -405,6 +511,7 @@ class TTS(commands.Cog):
 
         vc_channel = guild.get_channel(vc_id)
         if not isinstance(vc_channel, discord.VoiceChannel):
+            self._begin_recorded_incident(guild.id, "channel_unavailable", "unavailable", guild.voice_client, detection_path)
             self._set_voice_health(
                 guild.id,
                 configured=True,
@@ -419,6 +526,8 @@ class TTS(commands.Cog):
             self._voice_connected_guilds.add(guild.id)
             self._set_voice_health(guild.id, configured=True, state="connected")
             self._close_voice_incident(guild.id)
+            self._end_recorded_incident(guild.id, "recovered", "connected")
+            self._boundary_evidence.pop(guild.id, None)
             return voice_client
 
         # A healthy connection to the wrong room is stale too.  It is cleaned
@@ -428,6 +537,16 @@ class TTS(commands.Cog):
         # disconnect. Keep observed liveness separately so that transition is
         # still recorded as a recovery incident instead of a fresh startup.
         previously_healthy = guild.id in self._voice_connected_guilds
+        if voice_client is None:
+            status = "missing"
+        else:
+            try:
+                status = "wrong_channel" if voice_client.is_connected() else "disconnected"
+            except Exception:
+                status = "unknown"
+        incident_id = self._begin_recorded_incident(
+            guild.id, "liveness_lost" if previously_healthy else "initial_connect", status, voice_client, detection_path,
+        )
         if previously_healthy:
             self._open_voice_incident(guild.id, "VOICE_CONNECTION_LOST")
 
@@ -439,10 +558,13 @@ class TTS(commands.Cog):
                 self._voice_connected_guilds.add(guild.id)
                 self._set_voice_health(guild.id, configured=True, state="connected")
                 self._close_voice_incident(guild.id)
+                self._end_recorded_incident(guild.id, "recovered", "connected")
+                self._boundary_evidence.pop(guild.id, None)
                 return voice_client
 
             if voice_client:
-                await self._cleanup_voice_client(voice_client)
+                cleanup_outcome = await self._cleanup_voice_client(voice_client)
+                self._incident_log.record("cleanup", guild_id=guild.id, incident_id=incident_id, outcome=cleanup_outcome, status="disconnected")
 
             for attempt in range(1, VOICE_RECONNECT_ATTEMPTS + 1):
                 delay = self._retry_delay(attempt) if attempt < VOICE_RECONNECT_ATTEMPTS else None
@@ -454,20 +576,36 @@ class TTS(commands.Cog):
                     error_code="VOICE_RECONNECTING" if previously_healthy else None,
                     next_retry_at=next_retry_at,
                 )
+                self._incident_log.record(
+                    "attempt", guild_id=guild.id, incident_id=incident_id,
+                    attempt=attempt, status="recovering" if previously_healthy else "connecting",
+                )
                 try:
                     # Disable discord.py's unbounded reconnect loop. This
                     # bounded, jittered worker owns all retry timing instead.
-                    candidate = await vc_channel.connect(timeout=15.0, reconnect=False)
+                    candidate = await vc_channel.connect(timeout=15.0, reconnect=False, cls=_ObservedVoiceClient)
                     if self._voice_client_is_healthy(candidate, vc_id):
+                        self._incident_log.record("attempt_outcome", guild_id=guild.id, incident_id=incident_id, attempt=attempt, outcome="success", status="connected")
                         self._voice_connected_guilds.add(guild.id)
                         self._set_voice_health(guild.id, configured=True, state="connected")
                         self._close_voice_incident(guild.id)
+                        self._end_recorded_incident(guild.id, "recovered", "connected")
+                        self._boundary_evidence.pop(guild.id, None)
                         print(f"[TTS] 음성채널 연결 확인: {vc_channel.name}")
                         return candidate
-                    await self._cleanup_voice_client(candidate)
+                    cleanup_outcome = await self._cleanup_voice_client(candidate)
+                    self._incident_log.record("cleanup", guild_id=guild.id, incident_id=incident_id, outcome=cleanup_outcome, status="disconnected")
+                    self._incident_log.record("attempt_outcome", guild_id=guild.id, incident_id=incident_id, attempt=attempt, outcome="unhealthy_client", status="disconnected")
                 except asyncio.CancelledError:
+                    self._incident_log.record("attempt_outcome", guild_id=guild.id, incident_id=incident_id, attempt=attempt, outcome="cancelled", status="unknown")
                     raise
                 except Exception as exc:
+                    self._incident_log.record(
+                        "attempt_outcome", guild_id=guild.id, incident_id=incident_id,
+                        attempt=attempt, outcome="failure", status="disconnected",
+                        trigger="connect_timeout" if isinstance(exc, asyncio.TimeoutError) else None,
+                        close_code=exc.code if isinstance(exc, ConnectionClosed) else None,
+                    )
                     print(
                         f"[TTS] 음성채널 연결 시도 {attempt}/{VOICE_RECONNECT_ATTEMPTS} 실패 "
                         f"({vc_channel.name}, {type(exc).__name__})",
@@ -493,6 +631,7 @@ class TTS(commands.Cog):
                 error_code="VOICE_RECONNECT_EXHAUSTED",
             )
             self._open_voice_incident(guild.id, "VOICE_RECONNECT_EXHAUSTED")
+            self._incident_log.record("retry_exhausted", guild_id=guild.id, incident_id=incident_id, outcome="exhausted", status="exhausted")
             return None
 
     @commands.Cog.listener()
@@ -500,7 +639,7 @@ class TTS(commands.Cog):
         """봇 준비 시 설정된 모든 길드 음성채널에 연결"""
         await asyncio.sleep(2)  # 봇 초기화 대기
         for guild in self.bot.guilds:
-            await self.ensure_connected(guild)
+            await self.ensure_connected(guild, detection_path="ready")
         if not self.voice_keepalive.is_running():
             self.voice_keepalive.start()
 
@@ -508,7 +647,8 @@ class TTS(commands.Cog):
     async def voice_keepalive(self):
         """Check actual voice state every minute and perform bounded recovery."""
         for guild in self.bot.guilds:
-            await self.ensure_connected(guild)
+            await self.ensure_connected(guild, detection_path="keepalive")
+        self._incident_log.prune_if_due()
 
     @voice_keepalive.before_loop
     async def before_keepalive(self):
@@ -516,6 +656,8 @@ class TTS(commands.Cog):
 
     def cog_unload(self):
         self.voice_keepalive.cancel()
+        if getattr(self.bot, "_voice_incident_sink", None) == self._note_voice_boundary:
+            self.bot._voice_incident_sink = None
 
     # ── on_message ────────────────────────────────────────
 
@@ -566,7 +708,7 @@ class TTS(commands.Cog):
             return False
 
         # 2. 연결 확인 (이미 연결 중이면 그대로, 아니면 재연결)
-        voice_client = await self.ensure_connected(guild)
+        voice_client = await self.ensure_connected(guild, detection_path="playback")
         if not voice_client:
             print("[TTS] 음성채널 연결 없음 — 재생 취소")
             _remove_file(tmp_path)

@@ -32,6 +32,49 @@ Recovery is serialized per guild:
 Bridge target health is projected per guild. The aggregate container state is
 never copied across targets.
 
+### Voice incident evidence (implementation pending separate rollout)
+
+Each bot writes its own JSONL file at
+`/app/data/voice-incidents-001.jsonl` through `voice-incidents-004.jsonl`,
+using the already mounted data directory. This file is independent of Docker
+stdout. The implementation also permits legacy bot numbers 005–009 without
+changing their voice policy. A fresh random `process_id` at TTS cog startup
+distinguishes an `os.execv` process replacement even if the OS PID stays the
+same. `process_start` marks that lifecycle. The file is private to the
+container user; a pre-existing symlink or publicly readable file is rejected.
+
+Events contain a timestamp in milliseconds, bot and guild numbers, one
+incident ID, and selected fixed-enum status, trigger, detection path, and
+outcome fields. Voice WebSocket close codes are numeric (1000–4999) or null
+when unavailable. The scoped voice-client observer records a boundary event
+before discord.py 2.7.1 can clear the client. A later unhealthy observation
+links that boundary ID to the incident. An external voice-state event, a
+WebSocket timeout, and a failed connect may have no close code. The detection
+path is `ready`, `keepalive`, `playback`, or `other`. No voice token, endpoint,
+Discord message, exception text, or raw debug trace is written.
+
+`incident_start` precedes stale-client cleanup; `cleanup`, `attempt`,
+`attempt_outcome`, `retry_exhausted`, and `incident_end` share its ID. Repeated
+exhausted cycles retain the active incident until a healthy connection is
+observed or the configuration is removed. Recovery and alert behavior is
+unchanged if file writes fail. Retention runs at most once every five minutes
+when below the byte cap and on every cap crossing, keeping at most 14 days
+and 2 MiB per bot (pruning below the cap to leave headroom).
+
+For inspection, read the individual bot's JSONL file as the container user;
+correlate `incident_id` and `boundary_id`, then compare `process_id` across
+`process_start` records. A missing code is evidence unavailable, not a
+Discord closure code of zero. The incident file is local operational data,
+not a bridge route or a notification source. Deleting or rotating it manually
+is unnecessary; retain copies only under the same private access controls.
+
+The Compose Docker JSON stdout configuration is 10 MiB × 5 files per bot.
+Live host log cleanup has not been verified. Verify host disk and Docker log
+usage and capacity before any approved deployment; check the incident file's
+retention, owner/mode, actual close-code capture, and recovery continuity on
+the live bot during separately approved acceptance. No deployment or service
+restart is implied by this implementation.
+
 ## Container probe
 
 The process atomically refreshes `/tmp/dodol-bot-health.json` every five
