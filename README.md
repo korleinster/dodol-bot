@@ -768,13 +768,13 @@ Running on Mac Mini (Ubuntu 26.04 LTS) via Docker Compose.
 
 ### Latest Verified Rollout
 
-On 2026-10-07, reset-race fix `6d57ad8` was deployed in the approved
-`004 → 001 → 002 → 003` order. All four bots passed container, Discord,
-scheduler, and authenticated bridge health checks. Bot 003's configured voice
-connection was restored; the other bots remained voice-unconfigured. The
-online database backup and final live integrity check passed. Existing
-reservations were not reset as part of deployment. See the
-[rollout evidence](docs/reset-race-rollout.md) for per-bot times and checks.
+On 2026-12-09, reset backup and restore commands and private voice incident
+logs went live on all four bots at `bd5c32a`. The rollout followed
+`004 → 001 → 002 → 003`. Each bot passed container, Discord, scheduler, and
+authenticated bridge checks. Bot 003 reconnected to its configured voice
+channel. The online SQLite backup and live database passed `quick_check`.
+See the [rollout record](docs/w13-runtime-health.md#december-2026-rollout) for
+per-bot times and the scope of live and isolated verification.
 
 ### Initial Setup
 
@@ -834,9 +834,9 @@ docker compose up -d --no-deps --pull never dodol-bot-003
 Do not rely on `--force-recreate` alone after replacing a shared local image.
 Some Compose versions keep the prior `com.docker.compose.image` ID when they
 recreate the container. Explicit `rm -sf` followed by `up --pull never` makes
-the next container use the locally built `dodol-bot:latest` image. Compare the
-running container's `.Image` ID with `docker image inspect dodol-bot:latest`
-without printing container environment variables.
+the next container use the locally built image selected by Compose. Compare
+the running container's `.Image` ID with `docker image inspect` for the tag
+declared in the active Compose configuration.
 
 **Restart a single bot**:
 ```bash

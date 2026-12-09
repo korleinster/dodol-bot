@@ -32,7 +32,7 @@ Recovery is serialized per guild:
 Bridge target health is projected per guild. The aggregate container state is
 never copied across targets.
 
-### Voice incident evidence (implementation pending separate rollout)
+### Voice incident evidence
 
 Each bot writes its own JSONL file at
 `/app/data/voice-incidents-001.jsonl` through `voice-incidents-004.jsonl`,
@@ -69,11 +69,9 @@ not a bridge route or a notification source. Deleting or rotating it manually
 is unnecessary; retain copies only under the same private access controls.
 
 The Compose Docker JSON stdout configuration is 10 MiB × 5 files per bot.
-Live host log cleanup has not been verified. Verify host disk and Docker log
-usage and capacity before any approved deployment; check the incident file's
-retention, owner/mode, actual close-code capture, and recovery continuity on
-the live bot during separately approved acceptance. No deployment or service
-restart is implied by this implementation.
+Check host disk and Docker log usage before deployment. Use the isolated
+tests to verify retention and WebSocket close-code handling, and confirm
+that the live bot writes its process marker with mode `0600`.
 
 ## Container probe
 
@@ -96,7 +94,39 @@ control plane.
 - During rollout, verify each bot independently in the order approved by the
   owner and stop before the next bot if any health gate fails.
 
-## Production rollout
+## December 2026 rollout
+
+On 2026-12-09, the owner approved deploying reset backup and restore and
+voice incident logging to bots 001–004. The release kept the deployed R2
+base image and dependencies. All bots run application commit
+`bd5c32a9e506ca1d7935c95be8a5b295cef89d03` in `dodol-bot:botam-20261209` (image
+ID `sha256:d0ea59b5c0bac6efc6d44a0b29f0d5abf7d4deb21ffbe7c8f33396ccd3bd9b0a`).
+
+| Order | Bot | Gate time (KST) | Voice |
+| --- | --- | --- | --- |
+| 1 | 004 | 12:11:56 | Unconfigured |
+| 2 | 001 | 12:12:23 | Unconfigured |
+| 3 | 002 | 12:12:50 | Unconfigured |
+| 4 | 003 | 12:13:18 | Connected |
+
+- The full 153-test suite passed locally, in GitHub CI, and in the isolated
+  Mac Mini release image. Python compilation, Compose configuration, shell
+  syntax, and the credential scan passed.
+- Each bot reported the expected commit and image, zero restarts, fresh
+  Discord and scheduler health, and its original authenticated bridge target.
+  A final pass confirmed the same state for all four bots.
+- Every bot wrote a fresh voice process marker with mode `0600`. Bot 003 also
+  recorded the successful connection attempt and incident end for one incident
+  ID. Numeric WebSocket close codes and retention were exercised in the
+  isolated suite.
+- SQLite `quick_check` passed on the online backup and live database. The new
+  reset-backup table was present after deployment. Reset and restore were
+  exercised against isolated SQLite fixtures. Production acceptance used
+  read-only database and bridge probes.
+- The online backup and operation logs are stored in the private directory
+  `/home/leinster/botam-release-20261209-bd5c32a/`.
+
+## August 2026 rollout
 
 The owner-approved rollout completed on 2026-08-12 at commit `706b84b`.
 
