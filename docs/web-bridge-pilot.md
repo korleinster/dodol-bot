@@ -27,9 +27,13 @@ outside the 30-second window, reused nonces, invalid actors, and bodies over
 
 Every active access profile has its own 8–64 character password. leinsterCenter
 stores only a scrypt hash and salt, and derives the bot/guild target from the
-authenticated profile. Guests may use Botam records, reset, utilities, games,
+authenticated profile. Guests may use Botam records, reset, reset restore, utilities, games,
 and registered component actions; process restart, summon/settings, logs,
 deployment, and container control remain owner-only at both layers.
+
+`초기화 복원` (or `초기화복원`) uses the existing text-command endpoint and
+configured channel. It replaces the selected bot and guild's live non-fixed
+reservations, history, and cut contributions with their latest pre-reset backup.
 
 Targets report `commands`, `components`, and `games` only when a text channel is
 configured. `tts` is true only when a voice channel is configured and the

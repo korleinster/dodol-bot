@@ -20,7 +20,7 @@ audits, and component claims to bot numbers 001–004.
 - PK: `(guild_id, bot_number)`
 - `소환 뚠뚠봇001` 명령 시 대상 서버를 UPSERT하고 다른 서버의 같은
   봇 채널 ID를 NULL로 만든다.
-- 서버 이동 시 `bosses`, `schedules`, `contributions`의 길드 연결을 한
+- 서버 이동 시 `bosses`, `schedules`, `contributions`, `botam_reset_backup`의 길드 연결을 한
   `BEGIN IMMEDIATE` 트랜잭션에서 대상 서버로 변경한다. 대상에 기존 데이터가
   있거나 기본 보스 동기화·stale 일정 복구가 실패하면 전체 롤백한다.
 - 대상 `guild_config`는 기본 보스 동기화와 stale 일정 복구가 성공할 때까지
@@ -112,7 +112,7 @@ retry는 최대 5회이며, 다음 retry 시각이 `scheduled_at + 15초`를 넘
 
 ## contributions
 
-컷 처리자 기여 기록. `초기화` 명령 시 schedules와 함께 삭제됨.
+컷 처리자 기여 기록. `초기화` 명령 시 일반·임의 예약과 함께 백업 후 삭제됨.
 
 | 컬럼 | 타입 | 설명 |
 |---|---|---|
@@ -126,6 +126,23 @@ retry는 최대 5회이며, 다음 retry 시각이 `scheduled_at + 15초`를 넘
 
 - 텍스트 명령(`체르 컷`) 및 버튼(`✅ 컷`) 모두 기록됨
 - 시즌/기간 구분 없음 — 초기화 전까지 누적
+
+---
+
+## botam_reset_backup
+
+공유 `bot.db`에 보관하는 최신 초기화 직전 백업이다.
+
+| 컬럼 | 타입 | 설명 |
+|---|---|---|
+| `guild_id` | INTEGER | Discord 서버 ID |
+| `bot_number` | INTEGER | 봇 번호 |
+| `saved_at` | INTEGER | 백업 시점의 Unix 타임스탬프(초) |
+| `payload` | TEXT | 일반·임의 예약 및 이력과 컷 기여 기록의 JSON |
+
+- PK는 `(guild_id, bot_number)`이며 초기화마다 같은 행을 갱신한다.
+- 백업 갱신과 운영 기록 삭제는 하나의 `BEGIN IMMEDIATE` 트랜잭션에서 커밋된다.
+- 복원도 같은 방식으로 현재 기록 삭제와 백업 기록 삽입을 함께 커밋한다. 스케줄러가 가지고 있는 이전 예약 ID와 겹치지 않도록 새 ID를 발급한다.
 
 ---
 

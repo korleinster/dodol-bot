@@ -25,10 +25,12 @@ if "gtts" not in sys.modules:
 
 from src import db as db_module
 from src.cogs import tts as tts_module
+from src.cogs.boss import Boss
 from src.cogs.minigame import Minigame
 from src.cogs.tts import TTS, parse_tts_command
 from src.web_bridge import (
     MAX_BOT_DISPLAY_NAME,
+    BridgeJob,
     WebBridge,
     _actor_id,
     _broadcast_event_metadata,
@@ -346,6 +348,33 @@ class WebBroadcastBridgeTest(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.bridge = WebBridge(self.bot, "b" * 32, Path(self.tmp.name) / "bridge.sock")
+
+    async def test_web_guest_can_restore_the_configured_botam_backup(self):
+        async with db_module.get_db() as db:
+            await db.execute(
+                "INSERT INTO schedules (guild_id, bot_number, content, scheduled_at) "
+                "VALUES (100,3,'백업한 예약','2026-10-07T12:00:00')",
+            )
+            await db.commit()
+        await db_module.reset_botam(100, 3, 200)
+
+        boss = Boss.__new__(Boss)
+        boss.bot = self.bot
+        boss.bn = 3
+        channel = SimpleNamespace(id=200, send=AsyncMock(return_value=SimpleNamespace(id=42)))
+        self.bot.get_channel = Mock(return_value=channel)
+        self.bot.get_cog = lambda name: boss if name == "Boss" else None
+        self.bot.is_ready = lambda: True
+        job = BridgeJob(id="restore", actor_ref="guest:42", command="초기화 복원", guild_id=100)
+
+        self.bridge._validate_command(job.command)
+        await self.bridge._run_command(job, guild_id=100, nickname="테스터", is_tts=False)
+
+        self.assertEqual(job.status, "succeeded")
+        self.assertIn("백업으로 교체했습니다", job.events[-1]["content"])
+        async with db_module.get_db() as db:
+            async with db.execute("SELECT guild_id, bot_number, content FROM schedules") as cursor:
+                self.assertEqual([tuple(row) async for row in cursor], [(100, 3, "백업한 예약")])
 
     async def asyncTearDown(self):
         db_module.DB_PATH = self.previous_path

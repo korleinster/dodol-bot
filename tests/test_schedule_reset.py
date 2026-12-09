@@ -29,7 +29,8 @@ class ScheduleResetTest(unittest.IsolatedAsyncioTestCase):
         )
         self.message = SimpleNamespace(
             guild=SimpleNamespace(id=100),
-            channel=SimpleNamespace(send=AsyncMock()),
+            channel=SimpleNamespace(id=200, send=AsyncMock()),
+            author=SimpleNamespace(bot=False),
         )
         with sqlite3.connect(db_module.DB_PATH) as db:
             for guild_id, bot_number in ((100, 4), (101, 4), (100, 3)):
@@ -90,6 +91,20 @@ class ScheduleResetTest(unittest.IsolatedAsyncioTestCase):
     async def _tick(self):
         with patch.object(boss_module, "now", return_value=self.reference):
             await self.cog._check_schedules_inner()
+
+    async def _send_command(self, command):
+        self.message.content = command
+        await self.cog.on_message(self.message)
+
+    def _add_reservation(self, content):
+        with sqlite3.connect(db_module.DB_PATH) as db:
+            db.execute(
+                """INSERT INTO schedules
+                   (guild_id, bot_number, content, scheduled_at, warned_5min,
+                    delivery_retry_after, delivery_retry_count, delivery_error_code)
+                   VALUES (100,4,?,'2026-10-07T06:30:00',1,'2026-10-07T06:29:45',2,'TEST_RETRY')""",
+                (content,),
+            )
 
     async def _tick_with_concurrent_write(self, action):
         original_execute = aiosqlite.Connection.execute
@@ -170,6 +185,124 @@ class ScheduleResetTest(unittest.IsolatedAsyncioTestCase):
         await self.cog._cmd_botam_reset(self.message)
         await self._tick()
         self.assertEqual(self._normal_rows(), [])
+
+    async def test_restore_replaces_live_records_and_preserves_other_scopes(self):
+        await db_module.init_db()
+        scope = "guild_id=100 AND bot_number=4"
+        queries = {
+            "schedules": f"SELECT * FROM schedules WHERE {scope} AND is_fixed=0 ORDER BY id",
+            "contributions": f"SELECT * FROM contributions WHERE {scope} ORDER BY id",
+        }
+        self._add_reservation("임의 예약")
+        with sqlite3.connect(db_module.DB_PATH) as db:
+            db.execute(
+                f"UPDATE contributions SET actor_type='web_guest', actor_ref='guest:300' WHERE {scope}",
+            )
+        original = {table: self._rows(sql) for table, sql in queries.items()}
+        preserved_queries = (
+            f"SELECT * FROM schedules WHERE NOT ({scope}) OR is_fixed=1 ORDER BY id",
+            f"SELECT * FROM contributions WHERE NOT ({scope}) ORDER BY id",
+            "SELECT * FROM bosses ORDER BY id",
+        )
+        preserved = [self._rows(sql) for sql in preserved_queries]
+
+        await self._send_command("초기화")
+        self._add_reservation("초기화 후 입력")
+        with sqlite3.connect(db_module.DB_PATH) as db:
+            db.execute(
+                "INSERT INTO contributions (guild_id, bot_number, user_id, username, boss_name) "
+                "VALUES (100,4,301,'NewUser','Normal')",
+            )
+        backup = self._rows("SELECT * FROM botam_reset_backup")
+        await db_module.init_db()
+        for command in ("초기화 복원", "초기화복원"):
+            await self._send_command(command)
+            self.assertIn("(KST)", self.message.channel.send.await_args.args[0])
+            for table, sql in queries.items():
+                restored = self._rows(sql)
+                expected = [row.copy() for row in original[table]]
+                old_ids = {row.pop("id") for row in expected}
+                restored_ids = {row.pop("id") for row in restored}
+                self.assertTrue(old_ids.isdisjoint(restored_ids))
+                self.assertEqual(restored, expected)
+        self.assertEqual(preserved, [self._rows(sql) for sql in preserved_queries])
+        self.assertEqual(backup, self._rows("SELECT * FROM botam_reset_backup"))
+
+    async def test_next_reset_overwrites_the_only_backup_even_when_empty(self):
+        self._add_reservation("첫 번째")
+        await self._send_command("초기화")
+        self._add_reservation("두 번째")
+        await self._send_command("전체삭제")
+        await self._send_command("초기화 복원")
+        self.assertEqual(
+            self._rows("SELECT content FROM schedules WHERE guild_id=100 AND bot_number=4 AND is_fixed=0"),
+            [{"content": "두 번째"}],
+        )
+
+        await self._send_command("보스전체삭제")
+        await self._send_command("초기화")
+        self._add_reservation("복원 때 지워질 예약")
+        await self._send_command("초기화 복원")
+        self.assertEqual(self._normal_rows(), [])
+        self.assertEqual(len(self._rows("SELECT * FROM botam_reset_backup")), 1)
+
+    async def test_restore_without_backup_or_from_wrong_channel_leaves_live_records(self):
+        before = self._normal_rows()
+        await self._send_command("초기화 복원")
+        self.message.channel.send.assert_awaited_once_with("복원할 초기화 백업이 없습니다.")
+        await self._send_command("초기화 복구")
+        self.assertEqual(self._normal_rows(), before)
+
+        await self._send_command("초기화")
+        self.message.channel.id = 201
+        self.message.channel.send.reset_mock()
+        await self._send_command("초기화 복원")
+        self.assertEqual(self._normal_rows(), [])
+        self.message.channel.send.assert_not_awaited()
+
+        with patch.object(self.cog, "get_text_channel", new=AsyncMock(return_value=201)):
+            await self._send_command("초기화")
+            await self._send_command("초기화 복원")
+        self.assertEqual(self._normal_rows(), [])
+        self.message.channel.id = 200
+        await self._send_command("초기화 복원")
+        self.assertEqual(self._normal_rows(), before)
+
+    async def test_failed_reset_or_restore_rolls_back_live_records_and_backup(self):
+        await self._send_command("초기화")
+        self._add_reservation("현재 예약")
+        with sqlite3.connect(db_module.DB_PATH) as db:
+            db.executescript("""
+                INSERT INTO contributions (guild_id, bot_number, user_id, username, boss_name)
+                VALUES (100,4,301,'NewUser','Normal');
+                CREATE TRIGGER fail_backup BEFORE UPDATE ON botam_reset_backup
+                BEGIN SELECT RAISE(ABORT, 'backup failed'); END;
+                CREATE TRIGGER fail_restore BEFORE INSERT ON contributions
+                BEGIN SELECT RAISE(ABORT, 'restore failed'); END;
+            """)
+        queries = (
+            "SELECT * FROM schedules ORDER BY id",
+            "SELECT * FROM contributions ORDER BY id",
+            "SELECT * FROM botam_reset_backup",
+        )
+        before = [self._rows(sql) for sql in queries]
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "backup failed"):
+            await db_module.reset_botam(100, 4, 200)
+        self.assertEqual(before, [self._rows(sql) for sql in queries])
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "restore failed"):
+            await db_module.restore_botam_reset(100, 4, 200)
+        self.assertEqual(before, [self._rows(sql) for sql in queries])
+
+    async def test_reset_and_restore_between_scheduler_read_and_write_rejects_old_id(self):
+        async def reset_and_restore():
+            await self._send_command("초기화")
+            await self._send_command("초기화 복원")
+
+        await self._tick_with_concurrent_write(reset_and_restore)
+        self.assertEqual(len(self._normal_rows()), 1)
+        await self._tick()
+        self.assertEqual(len(self._normal_rows()), 2)
 
     async def test_concurrent_manual_reservation_is_not_duplicated(self):
         async def manual_reservation():

@@ -32,6 +32,47 @@ Recovery is serialized per guild:
 Bridge target health is projected per guild. The aggregate container state is
 never copied across targets.
 
+### Voice incident evidence
+
+Each bot writes its own JSONL file at
+`/app/data/voice-incidents-001.jsonl` through `voice-incidents-004.jsonl`,
+using the already mounted data directory. This file is independent of Docker
+stdout. The implementation also permits legacy bot numbers 005–009 without
+changing their voice policy. A fresh random `process_id` at TTS cog startup
+distinguishes an `os.execv` process replacement even if the OS PID stays the
+same. `process_start` marks that lifecycle. The file is private to the
+container user; a pre-existing symlink or publicly readable file is rejected.
+
+Events contain a timestamp in milliseconds, bot and guild numbers, one
+incident ID, and selected fixed-enum status, trigger, detection path, and
+outcome fields. Voice WebSocket close codes are numeric (1000–4999) or null
+when unavailable. The scoped voice-client observer records a boundary event
+before discord.py 2.7.1 can clear the client. A later unhealthy observation
+links that boundary ID to the incident. An external voice-state event, a
+WebSocket timeout, and a failed connect may have no close code. The detection
+path is `ready`, `keepalive`, `playback`, or `other`. No voice token, endpoint,
+Discord message, exception text, or raw debug trace is written.
+
+`incident_start` precedes stale-client cleanup; `cleanup`, `attempt`,
+`attempt_outcome`, `retry_exhausted`, and `incident_end` share its ID. Repeated
+exhausted cycles retain the active incident until a healthy connection is
+observed or the configuration is removed. Recovery and alert behavior is
+unchanged if file writes fail. Retention runs at most once every five minutes
+when below the byte cap and on every cap crossing, keeping at most 14 days
+and 2 MiB per bot (pruning below the cap to leave headroom).
+
+For inspection, read the individual bot's JSONL file as the container user;
+correlate `incident_id` and `boundary_id`, then compare `process_id` across
+`process_start` records. A missing code is evidence unavailable, not a
+Discord closure code of zero. The incident file is local operational data,
+not a bridge route or a notification source. Deleting or rotating it manually
+is unnecessary; retain copies only under the same private access controls.
+
+The Compose Docker JSON stdout configuration is 10 MiB × 5 files per bot.
+Check host disk and Docker log usage before deployment. Use the isolated
+tests to verify retention and WebSocket close-code handling, and confirm
+that the live bot writes its process marker with mode `0600`.
+
 ## Container probe
 
 The process atomically refreshes `/tmp/dodol-bot-health.json` every five
@@ -53,7 +94,39 @@ control plane.
 - During rollout, verify each bot independently in the order approved by the
   owner and stop before the next bot if any health gate fails.
 
-## Production rollout
+## December 2026 rollout
+
+On 2026-12-09, the owner approved deploying reset backup and restore and
+voice incident logging to bots 001–004. The release kept the deployed R2
+base image and dependencies. All bots run application commit
+`bd5c32a9e506ca1d7935c95be8a5b295cef89d03` in `dodol-bot:botam-20261209` (image
+ID `sha256:d0ea59b5c0bac6efc6d44a0b29f0d5abf7d4deb21ffbe7c8f33396ccd3bd9b0a`).
+
+| Order | Bot | Gate time (KST) | Voice |
+| --- | --- | --- | --- |
+| 1 | 004 | 12:11:56 | Unconfigured |
+| 2 | 001 | 12:12:23 | Unconfigured |
+| 3 | 002 | 12:12:50 | Unconfigured |
+| 4 | 003 | 12:13:18 | Connected |
+
+- The full 153-test suite passed locally, in GitHub CI, and in the isolated
+  Mac Mini release image. Python compilation, Compose configuration, shell
+  syntax, and the credential scan passed.
+- Each bot reported the expected commit and image, zero restarts, fresh
+  Discord and scheduler health, and its original authenticated bridge target.
+  A final pass confirmed the same state for all four bots.
+- Every bot wrote a fresh voice process marker with mode `0600`. Bot 003 also
+  recorded the successful connection attempt and incident end for one incident
+  ID. Numeric WebSocket close codes and retention were exercised in the
+  isolated suite.
+- SQLite `quick_check` passed on the online backup and live database. The new
+  reset-backup table was present after deployment. Reset and restore were
+  exercised against isolated SQLite fixtures. Production acceptance used
+  read-only database and bridge probes.
+- The online backup and operation logs are stored in the private directory
+  `/home/leinster/botam-release-20261209-bd5c32a/`.
+
+## August 2026 rollout
 
 The owner-approved rollout completed on 2026-08-12 at commit `706b84b`.
 
