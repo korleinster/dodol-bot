@@ -20,7 +20,7 @@ services:
       args:
         GIT_COMMIT: ${GIT_COMMIT:-unknown}
     image: dodol-bot:botam-20261209
-    restart: always
+    restart: unless-stopped
     environment:
       <<: *runtime-environment
       BOT_NUMBER: "1"
@@ -47,7 +47,7 @@ services:
 
   dodol-bot-002:
     image: dodol-bot:botam-20261209
-    restart: always
+    restart: unless-stopped
     environment:
       <<: *runtime-environment
       BOT_NUMBER: "2"
@@ -74,7 +74,7 @@ services:
 
   dodol-bot-003:
     image: dodol-bot:botam-20261209
-    restart: always
+    restart: unless-stopped
     environment:
       <<: *runtime-environment
       BOT_NUMBER: "3"
@@ -101,7 +101,7 @@ services:
 
   dodol-bot-004:
     image: dodol-bot:botam-20261209
-    restart: always
+    restart: unless-stopped
     environment:
       <<: *runtime-environment
       BOT_NUMBER: "4"

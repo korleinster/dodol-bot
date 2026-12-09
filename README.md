@@ -795,6 +795,13 @@ docker compose up -d --build
 docker compose logs -f  # confirm bots online
 ```
 
+The four production services use Docker's `unless-stopped` restart policy.
+After the Mac Mini's legacy Compose boot wrapper is replaced by its read-only
+status check, Docker restores previously running containers after a host reboot.
+To hold a service for maintenance, use `docker compose stop SERVICE`. Use
+`docker compose start SERVICE` to start that existing service again.
+Keep the container present so Docker can retain its stopped state.
+
 ### Update Code
 
 Each bot runs in its own container — updates can be applied bot-by-bot without restarting all instances.
