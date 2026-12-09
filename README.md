@@ -132,8 +132,8 @@ PLAYNC API keys are issued at [PLAYNC Developer Center](https://developers.playn
 
 When you first add the bot to a server, a server administrator deploys it with
 the `소환 뚠뚠봇001` command in any channel. Repeating the targeted summon in a
-different server moves that bot's one active binding and its boss, schedule,
-and contribution data without resetting them.
+different server moves that bot's active binding, bosses, schedules,
+contributions, and latest reset backup to the new server.
 
 The stored move is one SQLite write transaction: destination defaults are
 synchronized and stale schedules are reconciled before the destination binding
@@ -155,8 +155,8 @@ voice confirmation instead of reporting an unqualified success.
 - After deployment, commands only work in the configured text channel.
 - `설정` is silent outside that text channel. Summon and leave mutations require
   Discord server-management permission.
-- Leave commands clear only channel bindings. They never delete bosses,
-  schedules, contributions, or historical audit rows.
+- Leave commands clear only channel bindings. Bosses, schedules, contributions,
+  the reset backup, and historical audit rows are preserved.
 
 ## Multi-Bot Web Bridge
 
@@ -463,8 +463,8 @@ The exact-time alert shows **✅ Kill / 😶 Miss** buttons. Pressing them immed
 Z                    ← text-only next-5 reservation list (never queues TTS)
 Z+                   ← text-only full reservation list (never queues TTS)
 
-전체삭제              ← show contributor ranking, then reset non-fixed reservations/history + contribution records
-초기화                ← same as above (fixed-schedule bosses remain)
+초기화 / 전체삭제 / 보스전체삭제  ← show ranking, back up records, then reset
+초기화 복원 / 초기화복원        ← replace current records with the latest pre-reset backup
 
 기여자                ← show current cut contributor ranking
 보탐러                ← same as above
@@ -478,7 +478,8 @@ Z+                   ← text-only full reservation list (never queues TTS)
 Every cut (via text command or button) records the user.  
 - Kill embed shows `처리자: username` in the footer  
 - `기여자` / `보탐러`: shows ranked leaderboard up to current reset  
-- `초기화`: displays the final ranking, then clears non-fixed reservations, their history, and contribution records. Fixed-schedule reservations remain.
+- `초기화` displays the final ranking, then saves and clears non-fixed boss and custom reservations, their history, and cut contributions in one SQLite transaction. Each reset replaces the one backup for the current Discord server and bot, even when there are no records to save.
+- `초기화 복원` replaces those same live records, including anything entered since the reset. It reports the backup time in KST. The backup stays available until the next reset. Both commands preserve fixed reservations and apply in the configured Botam channel, including through the authenticated web command bridge.
 - Auto-miss checks that its source history still exists and no pending reservation exists in the same database statement that creates the next reservation. A reset that overlaps an in-flight auto-miss pass cannot restore old reservations or miss counts; concurrent manual input cannot create a duplicate auto-miss reservation.
 
 #### Auto-Miss

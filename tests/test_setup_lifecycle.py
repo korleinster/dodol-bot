@@ -207,6 +207,18 @@ class SetupPolicyTest(unittest.IsolatedAsyncioTestCase):
             before_config,
         )
 
+    async def test_reset_backup_follows_bot_to_new_guild(self):
+        self._seed_operational_data(100)
+        await db_module.reset_botam(100, 4, 101)
+        await self.cog.move_config(200, 201, 202)
+
+        self.assertEqual(self._execute("SELECT guild_id, bot_number FROM botam_reset_backup"), [(200, 4)])
+        self.assertIsNotNone(await db_module.restore_botam_reset(200, 4, 201))
+        self.assertEqual(
+            self._execute("SELECT guild_id, bot_number, username FROM contributions"),
+            [(200, 4, "테스터")],
+        )
+
     async def test_post_commit_voice_failure_is_reported_as_degraded_completion(self):
         self._seed_operational_data(100)
         message = _message()

@@ -17,7 +17,7 @@ from src.schedule_recovery import (
 
 
 _BOT_TARGET_RE = re.compile(r"^(?:뚠뚠봇)?0*([1-4])$")
-_DATA_TABLES = ("bosses", "schedules", "contributions")
+_DATA_TABLES = ("bosses", "schedules", "contributions", "botam_reset_backup")
 _KST = timezone(timedelta(hours=9))
 
 
@@ -80,8 +80,8 @@ class Setup(commands.Cog):
         """Atomically move this bot's one active binding and operational data.
 
         Historical broadcast and component-claim rows remain attached to their
-        original Discord messages. Bosses, schedules, and contributions follow
-        the active bot so moving servers does not reset live gameplay state.
+        original Discord messages. Boss records, schedules, contributions, and
+        the reset backup follow the active bot to the new guild.
         """
         async with self._binding_lock:
             async with get_db() as db:

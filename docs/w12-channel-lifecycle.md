@@ -7,7 +7,7 @@ Each bot number has one active Discord binding. A server administrator may run
 
 1. checks that there is at most one active data source;
 2. refuses to overwrite pre-existing target data;
-3. moves bosses, schedules, and contributions to the target guild;
+3. moves bosses, schedules, contributions, and the latest reset backup to the target guild;
 4. creates an inactive destination configuration, synchronizes default-boss
    definitions, and reconciles destination stale schedules;
 5. clears old text and voice channel IDs; and
@@ -27,12 +27,14 @@ not an unqualified success.
 Historical web broadcast events and component claims remain attached to their
 original Discord messages. An inactive configuration is omitted from bridge
 target discovery so `NULL` text bindings never escape as an invalid target.
+Reset and restore check the text binding again inside their write transaction,
+so a command received before a move can only write while its channel is still assigned.
 
 ## Leave behavior
 
 `음성나가기`, `채팅나가기`, and `전체나가기` require server-management
 permission and run only in the assigned text channel. They update channel IDs
-only. Bosses, schedules, contributions, and audit history remain intact.
+only. Bosses, schedules, contributions, the reset backup, and audit history remain intact.
 
 ## Scheduler incidents
 

@@ -66,6 +66,14 @@ CREATE TABLE IF NOT EXISTS contributions (
     cut_at       TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
+CREATE TABLE IF NOT EXISTS botam_reset_backup (
+    guild_id   INTEGER NOT NULL,
+    bot_number INTEGER NOT NULL,
+    saved_at   INTEGER NOT NULL,
+    payload    TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, bot_number)
+);
+
 -- 각 봇이 연결된 Discord 채널에 직접 발화한 내용을 웹 포털에
 -- 안전하게 중계하기 위한 append-only 이벤트 로그다.
 CREATE TABLE IF NOT EXISTS web_broadcast_event (
@@ -304,6 +312,85 @@ async def get_db():
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA busy_timeout=5000")
         yield db
+
+
+_RESET_TABLES = (
+    (
+        "schedules",
+        " AND COALESCE(is_fixed,0)=0",
+        "boss_name, content, scheduled_at, miss_count, warned_5min, warned_1min, "
+        "notified, delivery_retry_after, delivery_retry_count, delivery_error_code, created_at",
+    ),
+    ("contributions", "", "user_id, username, actor_type, actor_ref, boss_name, cut_at"),
+)
+_RESET_SCOPE = "guild_id=? AND bot_number=?"
+
+
+class BotamChannelChanged(Exception):
+    """The configured channel changed after the command was received."""
+
+
+async def _check_botam_channel(db, scope: tuple[int, int], channel_id: int) -> None:
+    async with db.execute(
+        f"SELECT 1 FROM guild_config WHERE {_RESET_SCOPE} AND text_channel_id=?",
+        (*scope, channel_id),
+    ) as cursor:
+        if await cursor.fetchone() is None:
+            raise BotamChannelChanged
+
+
+async def reset_botam(guild_id: int, bot_number: int, channel_id: int) -> None:
+    """Replace the scope's single snapshot and clear live records atomically."""
+    scope = (guild_id, bot_number)
+    async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await _check_botam_channel(db, scope, channel_id)
+        snapshot = {}
+        for table, filter_sql, columns in _RESET_TABLES:
+            async with db.execute(
+                f"SELECT {columns} FROM {table} WHERE {_RESET_SCOPE}{filter_sql} ORDER BY id",
+                scope,
+            ) as cursor:
+                snapshot[table] = [dict(row) async for row in cursor]
+            await db.execute(f"DELETE FROM {table} WHERE {_RESET_SCOPE}{filter_sql}", scope)
+
+        await db.execute(
+            """INSERT INTO botam_reset_backup (guild_id, bot_number, saved_at, payload)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(guild_id, bot_number) DO UPDATE SET
+                   saved_at=excluded.saved_at, payload=excluded.payload""",
+            (*scope, int(time.time()), json.dumps(snapshot, ensure_ascii=False)),
+        )
+        await db.commit()
+
+
+async def restore_botam_reset(guild_id: int, bot_number: int, channel_id: int) -> int | None:
+    """Replace live records with the latest snapshot and return its timestamp."""
+    scope = (guild_id, bot_number)
+    async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await _check_botam_channel(db, scope, channel_id)
+        async with db.execute(
+            f"SELECT saved_at, payload FROM botam_reset_backup WHERE {_RESET_SCOPE}", scope,
+        ) as cursor:
+            backup = await cursor.fetchone()
+        if backup is None:
+            return None
+
+        snapshot = json.loads(backup["payload"])
+        for table, filter_sql, columns in _RESET_TABLES:
+            await db.execute(f"DELETE FROM {table} WHERE {_RESET_SCOPE}{filter_sql}", scope)
+            fields = columns.split(", ")
+            placeholders = ", ".join("?" for _ in range(len(fields) + 2))
+            # Allocate fresh IDs so a scheduler tick holding pre-reset rows
+            # cannot claim or update the restored schedules by their old IDs.
+            await db.executemany(
+                f"INSERT INTO {table} (guild_id, bot_number, {columns}) VALUES ({placeholders})",
+                [(*scope, *(row[field] for field in fields)) for row in snapshot[table]],
+            )
+
+        await db.commit()
+        return backup["saved_at"]
 
 
 def _broadcast_json(value: object) -> str:

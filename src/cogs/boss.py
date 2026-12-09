@@ -19,7 +19,7 @@ from src.component_actions import (
     RegisteredComponentAction,
     boss_component_custom_id,
 )
-from src.db import get_db
+from src.db import BotamChannelChanged, get_db, reset_botam, restore_botam_reset
 from src.korean import boss_matches, normalize_time
 from src.schedule_recovery import (
     SCHEDULE_LATE_DELIVERY_GRACE_SECONDS,
@@ -564,6 +564,8 @@ class Boss(commands.Cog):
         cmd = content
         try:
             await self._dispatch(message, cmd)
+        except BotamChannelChanged:
+            await message.channel.send("설정된 보탐 채널이 바뀌었습니다. 현재 보탐 채널에서 다시 입력해 주세요.")
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -600,8 +602,11 @@ class Boss(commands.Cog):
             await self._cmd_botam(message, include_fixed="+" in head)
             return
 
-        # 예약 전체 초기화
-        if head in ("전체삭제", "초기화", "보스전체삭제"):
+        # 예약 초기화 및 복원
+        if parts in (["초기화", "복원"], ["초기화복원"]):
+            await self._cmd_botam_restore(message)
+            return
+        if head in ("전체삭제", "초기화", "보스전체삭제") and len(parts) == 1:
             await self._cmd_botam_reset(message)
             return
 
@@ -821,18 +826,23 @@ class Boss(commands.Cog):
         if ranking_embed:
             await message.channel.send(embed=ranking_embed)
 
-        async with get_db() as db:
-            # 일반/임의 예약의 과거 notified=1 행까지 삭제해야 자동 미입력 재생성을 막을 수 있다.
-            await db.execute(
-                "DELETE FROM schedules WHERE guild_id=? AND bot_number=? AND COALESCE(is_fixed,0)=0",
-                (message.guild.id, self.bn),
-            )
-            await db.execute(
-                "DELETE FROM contributions WHERE guild_id=? AND bot_number=?",
-                (message.guild.id, self.bn),
-            )
-            await db.commit()
-        await message.channel.send("🗑️ 고정 보스 제외 모든 예약 기록과 기여 기록이 초기화되었습니다.")
+        await reset_botam(message.guild.id, self.bn, message.channel.id)
+        await message.channel.send(
+            "🗑️ 일반·임의 예약과 과거 이력, 컷 기여 기록을 백업했습니다. 초기화가 완료됐습니다.\n"
+            "`초기화 복원`을 입력하면 이번 초기화 직전 기록으로 돌아갑니다."
+        )
+
+    async def _cmd_botam_restore(self, message: discord.Message):
+        saved_at = await restore_botam_reset(message.guild.id, self.bn, message.channel.id)
+        if saved_at is None:
+            await message.channel.send("복원할 초기화 백업이 없습니다.")
+            return
+
+        backup_time = datetime.fromtimestamp(saved_at, KST).strftime("%Y-%m-%d %H:%M:%S")
+        await message.channel.send(
+            f"✅ 현재 일반·임의 예약과 과거 이력, 컷 기여 기록을 "
+            f"**{backup_time} (KST)** 백업으로 교체했습니다."
+        )
 
     # ── 기여 랭킹 ─────────────────────────────────────────
 
